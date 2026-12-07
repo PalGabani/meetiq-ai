@@ -1,7 +1,8 @@
 # Implementation Status
 
 ## Completed
-- Responsive Next.js dashboard prototype for overview, meetings, actions, search, and settings; sample dashboard values are marked demo data
+- Responsive Next.js dashboard connected to the API for authentication, live workspace metrics, meetings, actions, transcript search/playback, and settings
+- Recording creation/upload UI with explicit consent, client progress, cancellation, and user-triggered processing after upload
 - FastAPI liveness/readiness, Argon2id registration/login, short-lived JWT access tokens, personal workspaces, membership-scoped meeting CRUD, action listing/updates, and keyword search over stored segments
 - SQLAlchemy persistence models and request-ID/error responses
 - Consent-required MP3/WAV/M4A uploads with signature validation, `ffprobe` audio/duration checks, upload bounds, private MinIO storage, and authorized short-lived playback links
@@ -13,10 +14,10 @@
 
 ## Remaining for production
 - Provider integration (real transcription and LLM) and structured evidence-linked insights; current mock output contains no extracted items
-- Refresh-token rotation/revocation, logout, invitations, rate limits, and full owner/member management
+- Refresh-token rotation/revocation, server-side logout, invitations, rate limits, and full owner/member management
 - Automatic transient retries, stalled-job lease recovery, transcription chunking, revision editing, and human review
 - Retryable background deletion cleanup and durable media deletion status
-- Working frontend/API integration, non-demo metrics, action tracker mutations, approved-only Markdown/CSV exports, semantic search/Q&A, and E2E tests
+- Transcript editing/revisions, human review controls, approved-only Markdown/CSV exports, semantic search/Q&A, and end-to-end browser tests
 - CI pipeline, browser accessibility/mobile checks, and deployment
 
 ## Verification

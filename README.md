@@ -2,7 +2,7 @@
 
 MeetIQ is an AI meeting intelligence MVP that turns consented recordings into timestamped transcripts, evidence-linked summaries, decisions, risks, open questions, and reviewable actions.
 
-The current build is an early foundation: the dashboard is a clearly marked static demo, and the API has real bearer-token authentication plus persisted workspace and meeting endpoints. Audio processing, provider integration, and frontend-to-API wiring are not implemented yet; see [IMPLEMENTATION.md](./IMPLEMENTATION.md).
+The dashboard is connected to the API for registration/sign-in, workspace data, meeting creation, consented upload with progress/cancellation, job polling/retry, transcript playback/search, actions, and keyword search. Processing defaults to a clearly labeled mock provider and does not analyze uploaded audio. See [IMPLEMENTATION.md](./IMPLEMENTATION.md) for what remains.
 
 ## Run locally
 
