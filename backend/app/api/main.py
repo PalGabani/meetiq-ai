@@ -1,20 +1,24 @@
-from contextlib import asynccontextmanager
+from datetime import date, datetime, timezone
+from pathlib import Path
+import hashlib
+import tempfile
 from uuid import uuid4
-from datetime import date
 
 import jwt
 from fastapi.exceptions import RequestValidationError
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from kombu.exceptions import OperationalError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.database import Base, engine, get_db
+from app.core.database import get_db
 from app.core.security import create_access_token, decode_access_token, hash_password, verify_password
-from app.models.entities import ActionItem, Meeting, Membership, TranscriptSegment, User, Workspace
+from app.models.entities import ActionItem, Meeting, Membership, ProcessingJob, Recording, TranscriptSegment, User, Workspace
 from app.schemas.api import (
     ActionUpdate,
     LoginRequest,
@@ -25,14 +29,11 @@ from app.schemas.api import (
     UserResponse,
     WorkspaceCreate,
 )
+from app.services.media import MediaToolUnavailable, MediaValidationError, detect_audio_mime, probe_audio
+from app.services.storage import StorageUnavailable, delete_audio, playback_url, store_audio
+from app.workers.processing import process_meeting_job
 
-@asynccontextmanager
-async def lifespan(_: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    yield
-
-
-app = FastAPI(title="MeetIQ API", version="1.0.0", openapi_url="/api/v1/openapi.json", lifespan=lifespan)
+app = FastAPI(title="MeetIQ API", version="1.0.0", openapi_url="/api/v1/openapi.json")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_origin],
@@ -53,13 +54,19 @@ async def request_id_middleware(request: Request, call_next):
 
 @app.exception_handler(HTTPException)
 async def http_error_handler(request: Request, exc: HTTPException):
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    code = detail.get(
+        "code",
+        {401: "UNAUTHORIZED", 403: "FORBIDDEN", 404: "NOT_FOUND", 409: "CONFLICT"}.get(
+            exc.status_code, "REQUEST_ERROR"
+        ),
+    )
+    message = detail.get("message", str(exc.detail))
     return JSONResponse(
         status_code=exc.status_code,
         content={
-            "code": {401: "UNAUTHORIZED", 403: "FORBIDDEN", 404: "NOT_FOUND", 409: "CONFLICT"}.get(
-                exc.status_code, "REQUEST_ERROR"
-            ),
-            "message": str(exc.detail),
+            "code": code,
+            "message": message,
             "request_id": getattr(request.state, "request_id", str(uuid4())),
         },
         headers=exc.headers,
@@ -212,7 +219,236 @@ def meeting_detail(meeting_id: str, user: User = Depends(current_user), db: Sess
     return meeting
 
 
-@app.delete("/api/v1/meetings/{meeting_id}", status_code=202)
+@app.post("/api/v1/meetings/{meeting_id}/upload", status_code=201)
+def upload_recording(
+    meeting_id: str,
+    file: UploadFile = File(...),
+    consent_confirmed: bool = Form(...),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    meeting = db.get(Meeting, meeting_id)
+    if meeting is None:
+        raise HTTPException(404, "Meeting not found")
+    require_workspace(db, meeting.workspace_id, user.id)
+    if not consent_confirmed:
+        raise HTTPException(400, "Confirm that you have consent to process this recording")
+    if db.scalar(select(Recording).where(Recording.meeting_id == meeting.id)):
+        raise HTTPException(409, "This meeting already has a recording")
+
+    max_bytes = settings.max_upload_mb * 1024 * 1024
+    object_id = str(uuid4())
+    digest = hashlib.sha256()
+    size = 0
+    with tempfile.TemporaryDirectory() as temp_dir:
+        file_path = Path(temp_dir) / "recording"
+        header = b""
+        with file_path.open("wb") as target:
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                if not header:
+                    header = chunk[:32]
+                size += len(chunk)
+                if size > max_bytes:
+                    raise HTTPException(413, f"Recording exceeds the {settings.max_upload_mb} MB limit")
+                digest.update(chunk)
+                target.write(chunk)
+        if size == 0:
+            raise HTTPException(422, "Recording file is empty")
+        try:
+            mime_type = detect_audio_mime(header)
+            duration_ms = probe_audio(file_path)
+        except MediaValidationError as exc:
+            raise HTTPException(422, {"code": exc.code, "message": str(exc)}) from exc
+        except MediaToolUnavailable as exc:
+            raise HTTPException(503, "Media verification is unavailable on this server") from exc
+
+        extension = {"audio/mpeg": "mp3", "audio/wav": "wav", "audio/mp4": "m4a"}[mime_type]
+        object_key = f"workspaces/{meeting.workspace_id}/meetings/{meeting.id}/{object_id}.{extension}"
+        try:
+            store_audio(object_key, file_path, mime_type)
+        except StorageUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
+
+    recording = Recording(
+        meeting_id=meeting.id,
+        object_key=object_key,
+        mime_type=mime_type,
+        bytes=size,
+        duration_ms=duration_ms,
+        checksum=digest.hexdigest(),
+    )
+    db.add(recording)
+    meeting.status = "UPLOADED"
+    meeting.consent_at = datetime.now(timezone.utc)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        try:
+            delete_audio(object_key)
+        except StorageUnavailable as cleanup_exc:
+            raise HTTPException(503, "Upload conflicted and stored audio cleanup failed") from cleanup_exc
+        raise HTTPException(409, "This meeting already has a recording") from exc
+    except SQLAlchemyError:
+        db.rollback()
+        try:
+            delete_audio(object_key)
+        except StorageUnavailable as cleanup_exc:
+            raise HTTPException(503, "Upload failed and stored audio cleanup failed") from cleanup_exc
+        raise
+    db.refresh(recording)
+    return {
+        "id": recording.id,
+        "meeting_id": meeting.id,
+        "mime_type": recording.mime_type,
+        "bytes": recording.bytes,
+        "duration_ms": recording.duration_ms,
+        "status": recording.status,
+    }
+
+
+@app.post("/api/v1/meetings/{meeting_id}/process", status_code=202)
+def start_processing(meeting_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    meeting = db.get(Meeting, meeting_id)
+    if meeting is None:
+        raise HTTPException(404, "Meeting not found")
+    require_workspace(db, meeting.workspace_id, user.id)
+    recording = db.scalar(select(Recording).where(Recording.meeting_id == meeting.id))
+    if recording is None or meeting.consent_at is None:
+        raise HTTPException(409, "A consented, verified recording is required before processing")
+
+    idempotency_key = f"{meeting.id}:{recording.checksum}"
+    existing = db.scalar(select(ProcessingJob).where(ProcessingJob.idempotency_key == idempotency_key))
+    if existing is not None:
+        if existing.status == "FAILED":
+            raise HTTPException(409, "Processing failed; use the job retry endpoint")
+        return {"job_id": existing.id, "status": existing.status, "stage": existing.stage}
+
+    job = ProcessingJob(meeting_id=meeting.id, idempotency_key=idempotency_key)
+    db.add(job)
+    meeting.status = "QUEUED"
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(select(ProcessingJob).where(ProcessingJob.idempotency_key == idempotency_key))
+        if existing is None:
+            raise
+        return {"job_id": existing.id, "status": existing.status, "stage": existing.stage}
+    db.refresh(job)
+    try:
+        process_meeting_job.delay(job.id)
+    except OperationalError as exc:
+        job.status = "FAILED"
+        job.error_code = "QUEUE_UNAVAILABLE"
+        job.finished_at = datetime.now(timezone.utc)
+        meeting.status = "FAILED"
+        db.commit()
+        raise HTTPException(503, "Processing queue is unavailable; retry this job") from exc
+    return {"job_id": job.id, "status": job.status, "stage": job.stage}
+
+
+@app.get("/api/v1/jobs/{job_id}")
+def get_job(job_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    job = db.get(ProcessingJob, job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    meeting = db.get(Meeting, job.meeting_id)
+    require_workspace(db, meeting.workspace_id, user.id)
+    return {
+        "id": job.id,
+        "meeting_id": job.meeting_id,
+        "status": job.status,
+        "stage": job.stage,
+        "attempts": job.attempts,
+        "heartbeat_at": job.heartbeat_at,
+        "error_code": job.error_code,
+    }
+
+
+@app.post("/api/v1/jobs/{job_id}/retry", status_code=202)
+def retry_job(job_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    job = db.get(ProcessingJob, job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    meeting = db.get(Meeting, job.meeting_id)
+    require_workspace(db, meeting.workspace_id, user.id)
+    if job.status != "FAILED":
+        raise HTTPException(409, "Only failed jobs can be retried")
+    if job.attempts >= 3:
+        raise HTTPException(409, "Maximum processing attempts reached")
+    job.status = "QUEUED"
+    job.error_code = None
+    job.finished_at = None
+    meeting.status = "QUEUED"
+    db.commit()
+    try:
+        process_meeting_job.delay(job.id)
+    except OperationalError as exc:
+        job.status = "FAILED"
+        job.error_code = "QUEUE_UNAVAILABLE"
+        job.finished_at = datetime.now(timezone.utc)
+        meeting.status = "FAILED"
+        db.commit()
+        raise HTTPException(503, "Processing queue is unavailable; retry this job") from exc
+    return {"job_id": job.id, "status": job.status, "stage": job.stage}
+
+
+@app.get("/api/v1/meetings/{meeting_id}/transcript")
+def get_transcript(meeting_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    meeting = db.get(Meeting, meeting_id)
+    if meeting is None:
+        raise HTTPException(404, "Meeting not found")
+    require_workspace(db, meeting.workspace_id, user.id)
+    segments = db.scalars(
+        select(TranscriptSegment).where(TranscriptSegment.meeting_id == meeting.id).order_by(TranscriptSegment.ordinal)
+    ).all()
+    return {
+        "meeting_id": meeting.id,
+        "status": meeting.status,
+        "segments": [
+            {"id": s.id, "ordinal": s.ordinal, "start_ms": s.start_ms, "end_ms": s.end_ms, "speaker_label": s.speaker_label, "text": s.text}
+            for s in segments
+        ],
+    }
+
+
+@app.get("/api/v1/meetings/{meeting_id}/insights")
+def get_insights(meeting_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    meeting = db.get(Meeting, meeting_id)
+    if meeting is None:
+        raise HTTPException(404, "Meeting not found")
+    require_workspace(db, meeting.workspace_id, user.id)
+    job = db.scalar(
+        select(ProcessingJob)
+        .where(ProcessingJob.meeting_id == meeting.id, ProcessingJob.status == "SUCCEEDED")
+        .order_by(ProcessingJob.finished_at.desc())
+    )
+    if job is None or job.result_json is None:
+        raise HTTPException(409, "Insights are not available until processing succeeds")
+    return {"status": "draft", "provider": settings.llm_provider, **job.result_json}
+
+
+@app.get("/api/v1/meetings/{meeting_id}/audio")
+def get_audio_url(meeting_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    meeting = db.get(Meeting, meeting_id)
+    if meeting is None:
+        raise HTTPException(404, "Meeting not found")
+    require_workspace(db, meeting.workspace_id, user.id)
+    recording = db.scalar(select(Recording).where(Recording.meeting_id == meeting.id))
+    if recording is None or recording.status != "AVAILABLE":
+        raise HTTPException(404, "Audio recording not found")
+    try:
+        url = playback_url(recording.object_key)
+    except StorageUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return {"url": url, "expires_in": 300}
+
+
+@app.delete("/api/v1/meetings/{meeting_id}")
 def delete_meeting(meeting_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     meeting = db.get(Meeting, meeting_id)
     if meeting is None:
@@ -220,9 +456,15 @@ def delete_meeting(meeting_id: str, user: User = Depends(current_user), db: Sess
     _, membership = require_workspace(db, meeting.workspace_id, user.id)
     if membership.role != "owner" and meeting.created_by != user.id:
         raise HTTPException(403, "Only the meeting creator or workspace owner can delete it")
+    recording = db.scalar(select(Recording).where(Recording.meeting_id == meeting.id))
+    if recording is not None:
+        try:
+            delete_audio(recording.object_key)
+        except StorageUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
     db.delete(meeting)
     db.commit()
-    return {"status": "deleted"}
+    return JSONResponse(status_code=200, content={"status": "deleted"})
 
 
 @app.get("/api/v1/workspaces/{workspace_id}/actions")
