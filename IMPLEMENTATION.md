@@ -4,20 +4,24 @@
 - Responsive Next.js dashboard prototype for overview, meetings, actions, search, and settings; sample dashboard values are marked demo data
 - FastAPI liveness/readiness, Argon2id registration/login, short-lived JWT access tokens, personal workspaces, membership-scoped meeting CRUD, action listing/updates, and keyword search over stored segments
 - SQLAlchemy persistence models and request-ID/error responses
-- Deterministic mock transcription/extraction examples
+- Consent-required MP3/WAV/M4A uploads with signature validation, `ffprobe` audio/duration checks, upload bounds, private MinIO storage, and authorized short-lived playback links
+- Durable idempotent Celery jobs with status/retry endpoints, transcript persistence, checkpointed demo processing, and explicit error when non-mock providers are selected
+- Alembic initial schema migration
+- Deterministic mock output explicitly labeled as demo and never represented as analysis of the uploaded audio
 - Docker Compose topology for API, web, PostgreSQL/pgvector, Redis, and MinIO
 - Architecture notes, local setup instructions, and focused tenant-isolation/authentication tests
 
 ## Remaining for production
-- Alembic migrations; the current local startup creates tables directly
+- Provider integration (real transcription and LLM) and structured evidence-linked insights; current mock output contains no extracted items
 - Refresh-token rotation/revocation, logout, invitations, rate limits, and full owner/member management
-- Multipart upload, consent capture, ffprobe validation, private S3 storage/playback, deletion cleanup, and Celery job processing/recovery
-- Real transcription and LLM adapters; transcript revision editing; evidence validation and review workflow
+- Automatic transient retries, stalled-job lease recovery, transcription chunking, revision editing, and human review
+- Retryable background deletion cleanup and durable media deletion status
 - Working frontend/API integration, non-demo metrics, action tracker mutations, approved-only Markdown/CSV exports, semantic search/Q&A, and E2E tests
 - CI pipeline, browser accessibility/mobile checks, and deployment
 
 ## Verification
 - `apps/web`: `npm run lint` and `npm run build` pass
-- `backend`: `python -m pytest -q` passes 3 tests under Python 3.11
+- `backend`: `python -m pytest -q` passes 11 tests under Python 3.11
+- Alembic initial migration applies to a clean SQLite database
 - `docker compose -f infra/compose.yaml config --quiet` passes
 - A full Compose startup and production acceptance tests have not been run

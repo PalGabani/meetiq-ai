@@ -15,7 +15,9 @@ docker compose -f infra/compose.yaml up --build
 - API docs: http://localhost:8000/docs
 - MinIO: http://localhost:9001
 
-The Compose stack uses mock provider mode by default. Copy `.env.example` to `.env` and replace placeholders before enabling hosted transcription or LLM providers.
+The Compose stack uses mock provider mode by default. Mock output is clearly marked and does not represent the uploaded audio. Copy `.env.example` to `.env`; a non-mock provider selection currently fails jobs explicitly because hosted adapters are not implemented.
+
+For direct host development, edit `.env` so PostgreSQL, Redis, and MinIO endpoints use `localhost` rather than the Compose service names (`postgres`, `redis`, `minio`).
 
 ## Development
 
@@ -27,6 +29,7 @@ npm run dev
 cd ../../backend
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe -m uvicorn app.api.main:app --reload --port 8000
 ```
 
