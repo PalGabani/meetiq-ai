@@ -369,6 +369,30 @@ def get_job(job_id: str, user: User = Depends(current_user), db: Session = Depen
     }
 
 
+@app.get("/api/v1/meetings/{meeting_id}/job")
+def get_latest_meeting_job(meeting_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    meeting = db.get(Meeting, meeting_id)
+    if meeting is None:
+        raise HTTPException(404, "Meeting not found")
+    require_workspace(db, meeting.workspace_id, user.id)
+    job = db.scalar(
+        select(ProcessingJob)
+        .where(ProcessingJob.meeting_id == meeting.id)
+        .order_by(ProcessingJob.created_at.desc())
+    )
+    if job is None:
+        raise HTTPException(404, "Processing job not found")
+    return {
+        "id": job.id,
+        "meeting_id": job.meeting_id,
+        "status": job.status,
+        "stage": job.stage,
+        "attempts": job.attempts,
+        "heartbeat_at": job.heartbeat_at,
+        "error_code": job.error_code,
+    }
+
+
 @app.post("/api/v1/jobs/{job_id}/retry", status_code=202)
 def retry_job(job_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     job = db.get(ProcessingJob, job_id)
