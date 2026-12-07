@@ -2,9 +2,12 @@
 
 MeetIQ is an AI meeting intelligence MVP that turns consented recordings into timestamped transcripts, evidence-linked summaries, decisions, risks, open questions, and reviewable actions.
 
+The current build is an early foundation: the dashboard is a clearly marked static demo, and the API has real bearer-token authentication plus persisted workspace and meeting endpoints. Audio processing, provider integration, and frontend-to-API wiring are not implemented yet; see [IMPLEMENTATION.md](./IMPLEMENTATION.md).
+
 ## Run locally
 
 ```powershell
+Copy-Item .env.example .env
 docker compose -f infra/compose.yaml up --build
 ```
 
@@ -22,13 +25,14 @@ npm install
 npm run dev
 
 cd ../../backend
-py -m pip install -r requirements.txt
-py -m uvicorn app.api.main:app --reload --port 8000
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn app.api.main:app --reload --port 8000
 ```
 
 API tests:
 
 ```powershell
 cd backend
-py -m pytest
+.\.venv\Scripts\python.exe -m pytest
 ```
