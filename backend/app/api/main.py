@@ -18,7 +18,17 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import create_access_token, decode_access_token, hash_password, verify_password
-from app.models.entities import ActionItem, Meeting, Membership, ProcessingJob, Recording, TranscriptSegment, User, Workspace
+from app.models.entities import (
+    ActionItem,
+    Meeting,
+    Membership,
+    ProcessingJob,
+    Recording,
+    TranscriptRevision,
+    TranscriptSegment,
+    User,
+    Workspace,
+)
 from app.schemas.api import (
     ActionUpdate,
     LoginRequest,
@@ -26,6 +36,7 @@ from app.schemas.api import (
     MeetingResponse,
     RegisterRequest,
     TokenResponse,
+    TranscriptUpdate,
     UserResponse,
     WorkspaceCreate,
 )
@@ -433,10 +444,127 @@ def get_transcript(meeting_id: str, user: User = Depends(current_user), db: Sess
     return {
         "meeting_id": meeting.id,
         "status": meeting.status,
+        "revision": meeting.current_transcript_revision or (1 if segments else 0),
         "segments": [
             {"id": s.id, "ordinal": s.ordinal, "start_ms": s.start_ms, "end_ms": s.end_ms, "speaker_label": s.speaker_label, "text": s.text}
             for s in segments
         ],
+    }
+
+
+@app.patch("/api/v1/meetings/{meeting_id}/transcript")
+def update_transcript(
+    meeting_id: str,
+    payload: TranscriptUpdate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    meeting = db.scalar(select(Meeting).where(Meeting.id == meeting_id).with_for_update())
+    if meeting is None:
+        raise HTTPException(404, "Meeting not found")
+    require_workspace(db, meeting.workspace_id, user.id)
+    if meeting.status != "READY":
+        raise HTTPException(409, "Transcript can only be edited after processing is ready")
+    segments = db.scalars(
+        select(TranscriptSegment)
+        .where(TranscriptSegment.meeting_id == meeting.id)
+        .order_by(TranscriptSegment.ordinal)
+    ).all()
+    if not segments:
+        raise HTTPException(409, "Transcript is not available for editing")
+
+    current_revision = meeting.current_transcript_revision or 1
+    if payload.base_revision != current_revision:
+        raise HTTPException(409, "Transcript changed since it was loaded; reload before saving")
+    revision = db.scalar(
+        select(TranscriptRevision).where(
+            TranscriptRevision.meeting_id == meeting.id,
+            TranscriptRevision.version == current_revision,
+        )
+    )
+    current_snapshot = [
+        {
+            "id": segment.id,
+            "ordinal": segment.ordinal,
+            "start_ms": segment.start_ms,
+            "end_ms": segment.end_ms,
+            "speaker_label": segment.speaker_label,
+            "text": segment.text,
+        }
+        for segment in segments
+    ]
+    if revision is None:
+        db.add(
+            TranscriptRevision(
+                meeting_id=meeting.id,
+                version=current_revision,
+                segments=current_snapshot,
+            )
+        )
+
+    segments_by_id = {segment.id: segment for segment in segments}
+    if any(edit.id not in segments_by_id for edit in payload.edits):
+        raise HTTPException(404, "Transcript segment not found")
+    for edit in payload.edits:
+        segment = segments_by_id[edit.id]
+        if "text" in edit.model_fields_set:
+            segment.text = edit.text.strip()
+        if "speaker_label" in edit.model_fields_set:
+            segment.speaker_label = edit.speaker_label.strip() if edit.speaker_label else None
+
+    next_revision = current_revision + 1
+    meeting.current_transcript_revision = next_revision
+    db.flush()
+    db.add(
+        TranscriptRevision(
+            meeting_id=meeting.id,
+            version=next_revision,
+            edited_by=user.id,
+            segments=[
+                {
+                    "id": segment.id,
+                    "ordinal": segment.ordinal,
+                    "start_ms": segment.start_ms,
+                    "end_ms": segment.end_ms,
+                    "speaker_label": segment.speaker_label,
+                    "text": segment.text,
+                }
+                for segment in segments
+            ],
+        )
+    )
+    latest_job = db.scalar(
+        select(ProcessingJob)
+        .where(ProcessingJob.meeting_id == meeting.id, ProcessingJob.status == "SUCCEEDED")
+        .order_by(ProcessingJob.finished_at.desc())
+    )
+    if latest_job is not None and latest_job.result_json is not None:
+        latest_job.result_json = {**latest_job.result_json, "_stale": True}
+    db.commit()
+    return {"revision": next_revision}
+
+
+@app.get("/api/v1/meetings/{meeting_id}/transcript/revisions")
+def transcript_revisions(meeting_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    meeting = db.get(Meeting, meeting_id)
+    if meeting is None:
+        raise HTTPException(404, "Meeting not found")
+    require_workspace(db, meeting.workspace_id, user.id)
+    revisions = db.scalars(
+        select(TranscriptRevision)
+        .where(TranscriptRevision.meeting_id == meeting.id)
+        .order_by(TranscriptRevision.version.desc())
+    ).all()
+    return {
+        "items": [
+            {
+                "version": revision.version,
+                "edited_by": revision.edited_by,
+                "created_at": revision.created_at,
+                "segments": revision.segments,
+            }
+            for revision in revisions
+        ]
     }
 
 
@@ -453,7 +581,12 @@ def get_insights(meeting_id: str, user: User = Depends(current_user), db: Sessio
     )
     if job is None or job.result_json is None:
         raise HTTPException(409, "Insights are not available until processing succeeds")
-    return {"status": "draft", "provider": settings.llm_provider, **job.result_json}
+    return {
+        "status": "draft",
+        "insights_stale": bool(job.result_json.get("_stale")),
+        "provider": settings.llm_provider,
+        **{key: value for key, value in job.result_json.items() if key != "_stale"},
+    }
 
 
 @app.get("/api/v1/meetings/{meeting_id}/audio")

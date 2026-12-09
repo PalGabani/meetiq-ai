@@ -7,7 +7,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.core.database import SessionLocal
-from app.models.entities import Meeting, ProcessingJob, Recording, TranscriptSegment
+from app.models.entities import Meeting, ProcessingJob, Recording, TranscriptRevision, TranscriptSegment
 from app.providers.mock import extract_mock, transcribe_mock
 
 celery_app = Celery("meetiq", broker=settings.redis_url)
@@ -67,6 +67,7 @@ def run_processing(job_id: str, session_factory: sessionmaker = SessionLocal):
         if resume_stage in {"QUEUED", "TRANSCRIBING"}:
             provider_segments = transcribe_mock(recording.duration_ms // 1000)
             db.execute(delete(TranscriptSegment).where(TranscriptSegment.meeting_id == meeting.id))
+            db.execute(delete(TranscriptRevision).where(TranscriptRevision.meeting_id == meeting.id))
             stored_segments = []
             for ordinal, segment in enumerate(provider_segments):
                 start_ms, end_ms = segment["start_ms"], segment["end_ms"]
@@ -85,6 +86,25 @@ def run_processing(job_id: str, session_factory: sessionmaker = SessionLocal):
                     )
                 )
             db.add_all(stored_segments)
+            db.flush()
+            meeting.current_transcript_revision = 1
+            db.add(
+                TranscriptRevision(
+                    meeting_id=meeting.id,
+                    version=1,
+                    segments=[
+                        {
+                            "id": segment.id,
+                            "ordinal": segment.ordinal,
+                            "start_ms": segment.start_ms,
+                            "end_ms": segment.end_ms,
+                            "speaker_label": segment.speaker_label,
+                            "text": segment.text,
+                        }
+                        for segment in stored_segments
+                    ],
+                )
+            )
             job.stage = "EXTRACTING"
             job.heartbeat_at = _utcnow()
             meeting.status = "EXTRACTING"

@@ -55,8 +55,12 @@ class Meeting(Base):
     meeting_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="DRAFT")
+    current_transcript_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     segments: Mapped[list["TranscriptSegment"]] = relationship(back_populates="meeting", cascade="all, delete-orphan")
+    transcript_revisions: Mapped[list["TranscriptRevision"]] = relationship(
+        back_populates="meeting", cascade="all, delete-orphan"
+    )
     actions: Mapped[list["ActionItem"]] = relationship(back_populates="meeting", cascade="all, delete-orphan")
     recording: Mapped["Recording | None"] = relationship(back_populates="meeting", cascade="all, delete-orphan", uselist=False)
     jobs: Mapped[list["ProcessingJob"]] = relationship(back_populates="meeting", cascade="all, delete-orphan")
@@ -74,6 +78,19 @@ class TranscriptSegment(Base):
     speaker_label: Mapped[str | None] = mapped_column(String(120), nullable=True)
     text: Mapped[str] = mapped_column(Text)
     meeting: Mapped[Meeting] = relationship(back_populates="segments")
+
+
+class TranscriptRevision(Base):
+    __tablename__ = "transcript_revisions"
+    __table_args__ = (UniqueConstraint("meeting_id", "version"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    meeting_id: Mapped[str] = mapped_column(ForeignKey("meetings.id", ondelete="CASCADE"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    segments: Mapped[list[dict]] = mapped_column(JSON)
+    edited_by: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    meeting: Mapped[Meeting] = relationship(back_populates="transcript_revisions")
 
 
 class Recording(Base):

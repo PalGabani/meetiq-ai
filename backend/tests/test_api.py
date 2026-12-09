@@ -218,9 +218,43 @@ def test_processing_is_idempotent_and_returns_explicit_mock_transcript(
     transcript = client.get(f"/api/v1/meetings/{meeting['id']}/transcript", headers=headers).json()
     assert len(transcript["segments"]) == 1
     assert "not derived from the uploaded audio" in transcript["segments"][0]["text"]
+    segment = transcript["segments"][0]
+    edited = client.patch(
+        f"/api/v1/meetings/{meeting['id']}/transcript",
+        headers=headers,
+        json={
+            "base_revision": transcript["revision"],
+            "edits": [{"id": segment["id"], "text": "Corrected transcript", "speaker_label": "Priya"}],
+        },
+    )
+    assert edited.status_code == 200
+    assert edited.json()["revision"] == 2
+    stale_edit = client.patch(
+        f"/api/v1/meetings/{meeting['id']}/transcript",
+        headers=headers,
+        json={"base_revision": 1, "edits": [{"id": segment["id"], "text": "Conflicting edit"}]},
+    )
+    assert stale_edit.status_code == 409
+    current_transcript = client.get(f"/api/v1/meetings/{meeting['id']}/transcript", headers=headers).json()
+    assert current_transcript["revision"] == 2
+    assert current_transcript["segments"][0]["text"] == "Corrected transcript"
+    assert current_transcript["segments"][0]["speaker_label"] == "Priya"
+    revisions = client.get(f"/api/v1/meetings/{meeting['id']}/transcript/revisions", headers=headers).json()
+    assert [revision["version"] for revision in revisions["items"]] == [2, 1]
+    assert revisions["items"][1]["segments"][0]["text"] == segment["text"]
     insights = client.get(f"/api/v1/meetings/{meeting['id']}/insights", headers=headers).json()
     assert insights["actions"] == []
     assert insights["decisions"] == []
+    assert insights["insights_stale"] is True
+    other_headers = {"Authorization": f"Bearer {other_token}"}
+    assert client.patch(
+        f"/api/v1/meetings/{meeting['id']}/transcript",
+        headers=other_headers,
+        json={"base_revision": 2, "edits": [{"id": segment["id"], "text": "Unauthorized"}]},
+    ).status_code == 404
+    assert client.get(
+        f"/api/v1/meetings/{meeting['id']}/transcript/revisions", headers=other_headers
+    ).status_code == 404
 
 
 def test_processing_rejects_evidence_ids_outside_the_meeting(

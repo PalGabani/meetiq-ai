@@ -3,13 +3,13 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft, Check, ChevronRight, CircleHelp, Clock3, FileAudio, LayoutDashboard,
-  ListChecks, LoaderCircle, LogOut, Search, Settings, Upload, Video, X, Zap,
+  ListChecks, LoaderCircle, LogOut, Pencil, Save, Search, Settings, Upload, Video, X, Zap,
 } from "lucide-react";
 import {
   Action, ApiError, Job, Meeting, actions as fetchActions, audioUrl, beginUpload,
   createMeeting, deleteMeeting, insights, latestJob, login, meetingDetail, me, meetings as fetchMeetings,
-  processMeeting, register, retryJob, search as searchMeetings, transcript, updateAction,
-  workspaces,
+  processMeeting, register, retryJob, search as searchMeetings, transcript, transcriptRevisions,
+  updateAction, updateTranscript, workspaces,
 } from "@/lib/api";
 
 type UserProfile = { id: string; email: string; name: string };
@@ -432,6 +432,8 @@ function MeetingDetail({ meeting, onBack, onRefresh, onDeleted }: {
 }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const [segments, setSegments] = useState<Awaited<ReturnType<typeof transcript>>["segments"]>([]);
+  const [revision, setRevision] = useState(0);
+  const [history, setHistory] = useState<Awaited<ReturnType<typeof transcriptRevisions>>["items"]>([]);
   const [summary, setSummary] = useState<Awaited<ReturnType<typeof insights>> | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [audio, setAudio] = useState("");
@@ -441,6 +443,12 @@ function MeetingDetail({ meeting, onBack, onRefresh, onDeleted }: {
   const [query, setQuery] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [editingId, setEditingId] = useState("");
+  const [editText, setEditText] = useState("");
+  const [editSpeaker, setEditSpeaker] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const loadSequence = useRef(0);
 
   const load = useCallback(async () => {
@@ -449,6 +457,8 @@ function MeetingDetail({ meeting, onBack, onRefresh, onDeleted }: {
     if (sequence !== loadSequence.current) return;
     setDetailError("");
     setSegments([]);
+    setRevision(0);
+    setHistory([]);
     setSummary(null);
     setJob(null);
     setAudio("");
@@ -456,6 +466,7 @@ function MeetingDetail({ meeting, onBack, onRefresh, onDeleted }: {
       const result = await transcript(meeting.id);
       if (sequence !== loadSequence.current) return;
       setSegments(result.segments);
+      setRevision(result.revision);
     } catch (error) {
       if (sequence !== loadSequence.current) return;
       setDetailError(error instanceof Error ? error.message : "Could not load transcript");
@@ -531,6 +542,53 @@ function MeetingDetail({ meeting, onBack, onRefresh, onDeleted }: {
     }
   }
 
+  function beginEdit(segment: (typeof segments)[number]) {
+    setEditingId(segment.id);
+    setEditText(segment.text);
+    setEditSpeaker(segment.speaker_label ?? "");
+  }
+
+  async function saveEdit(segmentId: string) {
+    setSavingEdit(true);
+    setDetailError("");
+    try {
+      await updateTranscript(meeting.id, revision, [{
+        id: segmentId,
+        text: editText,
+        speaker_label: editSpeaker.trim() || null,
+      }]);
+      setEditingId("");
+      setHistory([]);
+      await load();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not save transcript edit";
+      if (error instanceof ApiError && error.status === 409) {
+        await load();
+        setDetailError("Transcript changed in another session. The latest version has been loaded; review and try again.");
+      } else {
+        setDetailError(message);
+      }
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function toggleHistory() {
+    if (!showHistory && history.length === 0) {
+      setHistoryLoading(true);
+      try {
+        const result = await transcriptRevisions(meeting.id);
+        setHistory(result.items);
+      } catch (error) {
+        setDetailError(error instanceof Error ? error.message : "Could not load transcript history");
+        setHistoryLoading(false);
+        return;
+      }
+      setHistoryLoading(false);
+    }
+    setShowHistory((visible) => !visible);
+  }
+
   const filteredSegments = segments.filter((segment) => segment.text.toLowerCase().includes(query.toLowerCase()));
   function showEvidence(id: string) {
     const segment = segments.find((item) => item.id === id);
@@ -563,18 +621,31 @@ function MeetingDetail({ meeting, onBack, onRefresh, onDeleted }: {
       {activeStatuses.has(meeting.status) ? <section className="card process-card"><div><div className="card-title">Processing {statusLabel(meeting.status)}</div><div className="meeting-meta">{job?.error_code ?? "Status refreshes automatically while the job is active."}</div></div><LoaderCircle className="spin" size={19} /></section> : null}
 
       <section className="card detail-card">
-        <div className="card-head"><div className="card-title">Transcript</div><div className="segment-search"><Search size={14} /><input aria-label="Search transcript" placeholder="Find in transcript" value={query} onChange={(event) => setQuery(event.target.value)} /></div></div>
-        {filteredSegments.map((segment) => <button key={segment.id} className={`transcript-segment ${activeSegment === segment.id ? "segment-active" : ""}`} onClick={() => jumpTo(segment.start_ms)}>
-          <span className="segment-time">{formatTime(segment.start_ms)}</span><span className="segment-copy"><b>{segment.speaker_label ?? "Unknown speaker"}</b>{segment.text}</span>
-        </button>)}
+        <div className="card-head"><div><div className="card-title">Transcript <span className="revision-label">v{revision}</span></div></div><div className="transcript-tools"><button className="history-toggle" onClick={() => void toggleHistory()} disabled={historyLoading}>{historyLoading ? "Loading..." : showHistory ? "Hide history" : "History"}</button><div className="segment-search"><Search size={14} /><input aria-label="Search transcript" placeholder="Find in transcript" value={query} onChange={(event) => setQuery(event.target.value)} /></div></div></div>
+        {filteredSegments.map((segment) => <div key={segment.id} className="transcript-row">
+          {editingId === segment.id ? <>
+            <span className="segment-time">{formatTime(segment.start_ms)}</span>
+            <div className="segment-editor">
+              <input aria-label="Speaker label" placeholder="Unknown speaker" value={editSpeaker} onChange={(event) => setEditSpeaker(event.target.value)} />
+              <textarea aria-label="Transcript text" value={editText} onChange={(event) => setEditText(event.target.value)} rows={3} />
+              <div className="editor-actions"><button className="secondary" disabled={savingEdit} onClick={() => setEditingId("")}>Cancel</button><button className="primary" disabled={savingEdit || !editText.trim()} onClick={() => void saveEdit(segment.id)}><Save size={13} />{savingEdit ? "Saving..." : "Save revision"}</button></div>
+            </div>
+          </> : <>
+            <button className={`transcript-segment ${activeSegment === segment.id ? "segment-active" : ""}`} onClick={() => jumpTo(segment.start_ms)}>
+              <span className="segment-time">{formatTime(segment.start_ms)}</span><span className="segment-copy"><b>{segment.speaker_label ?? "Unknown speaker"}</b>{segment.text}</span>
+            </button>
+            <button className="transcript-edit" aria-label="Edit transcript segment" onClick={() => beginEdit(segment)} disabled={meeting.status !== "READY"}><Pencil size={14} /></button>
+          </>}
+        </div>)}
         {!filteredSegments.length && <EmptyState title={segments.length ? "No transcript matches" : "Transcript not ready"} detail={segments.length ? "Try another search term." : "When processing finishes, timestamped segments will appear here."} compact />}
+        {showHistory ? <div className="revision-history" aria-label="Transcript revision history">{history.map((item) => <details key={item.version}><summary>Version {item.version} · {new Date(item.created_at).toLocaleString()}</summary><div className="revision-snapshot">{item.segments.map((entry) => <p key={entry.id}><b>{entry.speaker_label ?? "Unknown speaker"}:</b> {entry.text}</p>)}</div></details>)}</div> : null}
       </section>
     </div>
     <aside className="detail-aside">
       <section className="card">
         <div className="card-head"><div className="card-title">Summary</div></div>
         <div className="insight-body">
-          {summary ? <><p>{summary.summary}</p>{summary.topics.length > 0 && <div className="topic-list">{summary.topics.map((topic) => <span className="topic" key={topic}>{topic}</span>)}</div>}<div className="demo-note">Provider: {summary.provider}. Review output before use.</div></> :
+          {summary ? <><p>{summary.summary}</p>{summary.topics.length > 0 && <div className="topic-list">{summary.topics.map((topic) => <span className="topic" key={topic}>{topic}</span>)}</div>}{summary.insights_stale ? <div className="stale-note" role="status">Transcript edited after this draft. Insights need regeneration before use.</div> : null}<div className="demo-note">Provider: {summary.provider}. Review output before use.</div></> :
             <div className="meeting-meta">Evidence-linked summary will appear after successful extraction.</div>}
         </div>
       </section>

@@ -156,12 +156,36 @@ export function retryJob(jobId: string) {
 }
 
 export function transcript(meetingId: string) {
-  return request<{ status: string; segments: Segment[] }>(`/api/v1/meetings/${meetingId}/transcript`);
+  return request<{ status: string; revision: number; segments: Segment[] }>(`/api/v1/meetings/${meetingId}/transcript`);
+}
+
+export function updateTranscript(
+  meetingId: string,
+  baseRevision: number,
+  edits: { id: string; text?: string; speaker_label?: string | null }[],
+) {
+  return request<{ revision: number }>(`/api/v1/meetings/${meetingId}/transcript`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ base_revision: baseRevision, edits }),
+  });
+}
+
+export function transcriptRevisions(meetingId: string) {
+  return request<{
+    items: {
+      version: number;
+      edited_by: string | null;
+      created_at: string;
+      segments: Segment[];
+    }[];
+  }>(`/api/v1/meetings/${meetingId}/transcript/revisions`);
 }
 
 export function insights(meetingId: string) {
   return request<{
     status: string;
+    insights_stale: boolean;
     provider: string;
     summary: string;
     topics: string[];
